@@ -30,7 +30,6 @@ import su.nightexpress.excellentcrates.crate.menu.MilestonesMenu;
 import su.nightexpress.excellentcrates.crate.menu.OpeningAmountMenu;
 import su.nightexpress.excellentcrates.crate.menu.OpeningCostMenu;
 import su.nightexpress.excellentcrates.crate.menu.PreviewMenu;
-import su.nightexpress.excellentcrates.data.crate.GlobalCrateData;
 import su.nightexpress.excellentcrates.data.crate.UserCrateData;
 import su.nightexpress.excellentcrates.data.reward.RewardData;
 import su.nightexpress.excellentcrates.dialog.DialogRegistry;
@@ -55,6 +54,8 @@ import su.nightexpress.nightcore.util.text.night.wrapper.TagWrappers;
 import su.nightexpress.nightcore.util.time.TimeFormatType;
 import su.nightexpress.nightcore.util.time.TimeFormats;
 import su.nightexpress.nightcore.util.wrapper.UniParticle;
+
+import su.nightexpress.excellentcrates.opening.NoAvailableRewardException;
 
 import java.io.File;
 import java.io.IOException;
@@ -632,22 +633,19 @@ public class CrateManager extends AbstractManager<CratesPlugin> {
 
         player.closeInventory(); // Cheat clients must die
 
-        Opening opening = this.plugin.getOpeningManager().createOpening(player, source, realCost);
-
-        if (!this.plugin.getOpeningManager().startOpening(player, opening, options.has(OpenOptions.Option.IGNORE_ANIMATION))) {
+        Opening opening;
+        try {
+            opening = this.plugin.getOpeningManager().createOpening(player, source, realCost);
+        }
+        catch (NoAvailableRewardException exhausted) {
+            Lang.CRATE_OPEN_ERROR_NO_REWARDS.message().send(player, repl -> repl.replace(crate.replacePlaceholders()));
             return false;
         }
-
-        if (realCost != null) {
-            realCost.takeAll(player);
-        }
-
-        ItemStack item = source.getItem();
-        if (item != null) {
-            item.setAmount(item.getAmount() - 1);
-        }
-
-        return true;
+        return this.plugin.getOpeningManager().startOpening(player, opening, options.has(OpenOptions.Option.IGNORE_ANIMATION), () -> {
+            if (realCost != null) realCost.takeAll(player);
+            ItemStack item = source.getItem();
+            if (item != null) item.setAmount(item.getAmount() - 1);
+        });
     }
 
     private void pushback(@NotNull Player player, @NotNull CrateSource source) {
@@ -680,13 +678,35 @@ public class CrateManager extends AbstractManager<CratesPlugin> {
     }
 
     public void giveReward(@NotNull Player player, @NotNull Reward reward) {
+        if (this.claimRewardLimits(player, Collections.singletonList(reward))) {
+            this.deliverReward(player, reward);
+        }
+    }
+
+    // A crate's limits are shared by independent regions. Reserve all winning slots or none.
+    public boolean claimRewardLimits(@NotNull Player player, @NotNull List<Reward> rewards) {
+        if (rewards.isEmpty()) return false;
+        Map<Reward, Integer> limited = new HashMap<>();
+        for (Reward reward : rewards) {
+            if (reward.getLimits().isEnabled()) limited.merge(reward, 1, Integer::sum);
+        }
+        if (limited.isEmpty()) return true;
+        synchronized (this.plugin.getDataManager()) {
+            for (var entry : limited.entrySet()) {
+                Reward reward = entry.getKey();
+                int left = reward.getAvailableRolls(player);
+                if (reward.isOnCooldown(player) || (left >= 0 && left < entry.getValue())) return false;
+            }
+            limited.forEach((reward, count) -> this.recordRolls(player, reward, count));
+            return true;
+        }
+    }
+
+    public void deliverReward(@NotNull Player player, @NotNull Reward reward) {
         reward.giveContent(player);
 
         Crate crate = reward.getCrate();
-        GlobalCrateData globalData = this.plugin.getDataManager().getCrateDataOrCreate(crate);
-
-        globalData.setLatestReward(reward);
-        globalData.setDirty(true);
+        this.plugin.getDataManager().recordReward(reward);
 
         if (reward.isBroadcast()) {
             Lang.CRATE_OPEN_REWARD_BROADCAST.message().broadcast(replacer -> replacer
@@ -696,7 +716,6 @@ public class CrateManager extends AbstractManager<CratesPlugin> {
             );
         }
 
-        this.addRollCount(player, reward);
         this.plugin.getCrateLogger().logReward(player, reward);
 
         CrateObtainRewardEvent event = new CrateObtainRewardEvent(reward, player);
@@ -704,8 +723,15 @@ public class CrateManager extends AbstractManager<CratesPlugin> {
     }
 
     public void addRollCount(@NotNull Player player, @NotNull Reward reward) {
+        synchronized (this.plugin.getDataManager()) {
+            this.recordRolls(player, reward, 1);
+        }
+    }
+
+    private void recordRolls(@NotNull Player player, @NotNull Reward reward, int count) {
         LimitValues limits = reward.getLimits();
         if (!limits.isEnabled()) return;
+        this.plugin.getDataManager().recordLimitChange();
 
         if (limits.hasGlobalCooldown() || limits.isGlobalAmountLimited()) {
             RewardData globalData = this.plugin.getDataManager().getRewardLimitOrCreate(reward, null);
@@ -713,7 +739,7 @@ public class CrateManager extends AbstractManager<CratesPlugin> {
                 globalData.setCooldownUntil(limits.generateGlobalCooldown());
             }
             if (limits.isGlobalAmountLimited()) {
-                globalData.addRoll(1);
+                globalData.addRoll(count);
             }
             globalData.setSaveRequired(true);
         }
@@ -724,7 +750,7 @@ public class CrateManager extends AbstractManager<CratesPlugin> {
                 playerData.setCooldownUntil(limits.generatePlayerCooldown());
             }
             if (limits.isPlayerAmountLimited()) {
-                playerData.addRoll(1);
+                playerData.addRoll(count);
             }
             playerData.setSaveRequired(true);
         }
@@ -773,7 +799,16 @@ public class CrateManager extends AbstractManager<CratesPlugin> {
                 Location location = worldPos.toLocation();
                 if (location == null) return;
 
-                this.plugin.runTask(location, () -> location.getNearbyPlayers(distance).forEach(player -> effect.playStep(location, particle, step, player)));
+                this.plugin.runTask(location, () -> {
+                    if (!location.isChunkLoaded()) return;
+                    for (Player viewer : location.getWorld().getPlayersSeeingChunk(worldPos.getX() >> 4, worldPos.getZ() >> 4)) {
+                        this.plugin.runOwned(viewer, () -> {
+                            if (viewer.getWorld() == location.getWorld() && viewer.getLocation().distanceSquared(location) <= distance * distance) {
+                                effect.playStep(location, particle, step, viewer);
+                            }
+                        });
+                    }
+                });
             });
         });
 

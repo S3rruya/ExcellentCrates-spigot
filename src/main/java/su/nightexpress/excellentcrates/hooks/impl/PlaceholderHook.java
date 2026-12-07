@@ -1,7 +1,12 @@
 package su.nightexpress.excellentcrates.hooks.impl;
 
 import me.clip.placeholderapi.expansion.PlaceholderExpansion;
+import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.HandlerList;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import su.nightexpress.excellentcrates.CratesPlugin;
@@ -20,6 +25,10 @@ import su.nightexpress.nightcore.util.time.TimeFormats;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 
 public class PlaceholderHook {
@@ -30,17 +39,30 @@ public class PlaceholderHook {
         if (expansion == null) {
             expansion = new Expansion(plugin);
             expansion.register();
+            Bukkit.getPluginManager().registerEvents(expansion, plugin);
         }
     }
 
     public static void shutdown() {
         if (expansion != null) {
+            expansion.active = false;
+            HandlerList.unregisterAll(expansion);
+            expansion.cache.clear();
             expansion.unregister();
             expansion = null;
         }
     }
 
-    private static class Expansion extends PlaceholderExpansion {
+    private static class Expansion extends PlaceholderExpansion implements Listener {
+
+        private static final class CachedValue {
+            volatile String value = "";
+            volatile long refreshed;
+            final AtomicBoolean pending = new AtomicBoolean();
+        }
+
+        private final Map<UUID, Map<String, CachedValue>> cache = new ConcurrentHashMap<>();
+        private volatile boolean active = true;
 
         private final CratesPlugin                                   plugin;
         private final Map<String, BiFunction<Player, Crate, String>> userPlaceholders;
@@ -66,7 +88,7 @@ public class PlaceholderHook {
             this.userPlaceholders.put("openings_raw", (player, crate) -> {
                 if (player == null || !player.isOnline()) return null;
 
-                CrateUser user = plugin.getUserManager().getOrFetch(player);
+                CrateUser user = plugin.getUserManager().getLoaded(player);
                 if (user == null) return null;
                 return String.valueOf(user.getCrateData(crate).getOpenings());
             });
@@ -75,7 +97,7 @@ public class PlaceholderHook {
                 if (player == null || !player.isOnline()) return null;
                 if (!crate.isOpeningCooldownEnabled()) return CoreLang.OTHER_INFINITY.text();
 
-                CrateUser user = plugin.getUserManager().getOrFetch(player);
+                CrateUser user = plugin.getUserManager().getLoaded(player);
                 if (user == null) return null;
                 UserCrateData data = user.getCrateData(crate);
 
@@ -88,7 +110,7 @@ public class PlaceholderHook {
             this.userPlaceholders.put("openings", (player, crate) -> {
                 if (player == null || !player.isOnline()) return null;
 
-                CrateUser user = plugin.getUserManager().getOrFetch(player);
+                CrateUser user = plugin.getUserManager().getLoaded(player);
                 if (user == null) return null;
                 return NumberUtil.format(user.getCrateData(crate).getOpenings());
             });
@@ -97,7 +119,7 @@ public class PlaceholderHook {
                 if (player == null || !player.isOnline()) return null;
                 if (!crate.isOpeningCooldownEnabled()) return Lang.OTHER_COOLDOWN_READY.text();
 
-                CrateUser user = plugin.getUserManager().getOrFetch(player);
+                CrateUser user = plugin.getUserManager().getLoaded(player);
                 if (user == null) return null;
                 UserCrateData data = user.getCrateData(crate);
 
@@ -110,7 +132,7 @@ public class PlaceholderHook {
             this.userPlaceholders.put("next_milestone_openings", (player, crate) -> {
                 if (player == null || !player.isOnline()) return null;
 
-                CrateUser user = plugin.getUserManager().getOrFetch(player);
+                CrateUser user = plugin.getUserManager().getLoaded(player);
                 if (user == null) return null;
                 int milestones = user.getCrateData(crate).getMilestone();
                 Milestone milestone = crate.getNextMilestone(milestones);
@@ -122,7 +144,7 @@ public class PlaceholderHook {
             this.userPlaceholders.put("next_milestone_reward", (player, crate) -> {
                 if (player == null || !player.isOnline()) return null;
 
-                CrateUser user = plugin.getUserManager().getOrFetch(player);
+                CrateUser user = plugin.getUserManager().getLoaded(player);
                 if (user == null) return null;
                 int milestones = user.getCrateData(crate).getMilestone();
                 Milestone milestone = crate.getNextMilestone(milestones);
@@ -154,6 +176,11 @@ public class PlaceholderHook {
             return this.plugin.getDescription().getVersion();
         }
 
+        @EventHandler
+        public void onQuit(PlayerQuitEvent event) {
+            this.cache.remove(event.getPlayer().getUniqueId());
+        }
+
         @Override
         public boolean persist() {
             return true;
@@ -169,7 +196,26 @@ public class PlaceholderHook {
                 Crate crate = plugin.getCrateManager().getCrateById(id);
                 if (crate == null) return null;
 
-                return entry.getValue().apply(player, crate);
+                var resolver = entry.getValue();
+                if (player == null || Bukkit.isOwnedByCurrentRegion(player)) return resolver.apply(player, crate);
+
+                var values = this.cache.computeIfAbsent(player.getUniqueId(), unused -> new ConcurrentHashMap<>());
+                CachedValue slot = values.computeIfAbsent(params, unused -> new CachedValue());
+                if ((slot.refreshed == 0L || System.nanoTime() - slot.refreshed >= TimeUnit.MILLISECONDS.toNanos(250))
+                    && slot.pending.compareAndSet(false, true)) {
+                    Runnable retired = () -> slot.pending.set(false);
+                    if (!player.getScheduler().execute(this.plugin, () -> {
+                        try {
+                            if (this.active) {
+                                String value = resolver.apply(player, crate);
+                                slot.value = value == null ? "" : value;
+                                slot.refreshed = System.nanoTime();
+                            }
+                        }
+                        finally { slot.pending.set(false); }
+                    }, retired, 1L)) retired.run();
+                }
+                return slot.value;
             }
 
             return null;

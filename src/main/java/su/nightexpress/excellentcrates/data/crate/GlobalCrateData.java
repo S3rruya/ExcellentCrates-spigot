@@ -1,6 +1,7 @@
 package su.nightexpress.excellentcrates.data.crate;
 
 import org.bukkit.entity.Player;
+import su.nightexpress.excellentcrates.data.StoredRow;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import su.nightexpress.excellentcrates.api.crate.Reward;
@@ -8,15 +9,14 @@ import su.nightexpress.excellentcrates.crate.impl.Crate;
 
 import java.util.UUID;
 
-public class GlobalCrateData {
+public class GlobalCrateData extends StoredRow {
 
     private final String crateId;
 
-    private UUID latestOpenerId;
-    private String latestOpenerName;
-    private String latestRewardId;
+    private volatile UUID latestOpenerId;
+    private volatile String latestOpenerName;
+    private volatile String latestRewardId;
 
-    private volatile boolean dirty;
 
     @NotNull
     public static GlobalCrateData create(@NotNull Crate crate) {
@@ -34,11 +34,11 @@ public class GlobalCrateData {
     }
 
     public boolean isDirty() {
-        return this.dirty;
+        return this.needsWrite();
     }
 
     public void setDirty(boolean dirty) {
-        this.dirty = dirty;
+        this.changed(dirty);
     }
 
     public void setLatestOpener(@NotNull Player player) {

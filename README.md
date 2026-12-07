@@ -1,4 +1,12 @@
-# About
+# ExcellentCrates for Folia
+
+This fork ports ExcellentCrates 6.6.1 to Folia 1.21.11. It builds on the region-threading work contributed in [upstream PR 352](https://github.com/nulli0n/ExcellentCrates-spigot/pull/352). The release identifier is `6.6.1-folia.1`.
+
+Player inventories and openings follow the player. Block visuals run on the crate region and placeholder expansion runs on the viewer's region. A single server reserves limited rewards across its regions. Interrupted paid openings are refunded, including when Folia stops its schedulers during shutdown. The plugin retains the upstream crate, key and database formats.
+
+[Build and run the laboratory tests](lab/README.md)
+
+## About
 <div align="center">
   <img src="https://nightexpressdev.com/excellentcrates/header.png">
 
@@ -45,16 +53,17 @@
 - Reward Logs. Log all reward rolls in a dedicated log file!
 - [**PlaceholderAPI**](https://nightexpressdev.com/excellentcrates/hooks/placeholder_api/) Support!
 
-## System Requirements
-- Server Software: [**Spigot**](https://www.spigotmc.org/link-forums/88/) or [**Paper**](https://papermc.io/downloads/paper) or [**Folia**](https://papermc.io/downloads/folia).
-- Server Version: <span style="color:red">**1.21.8**</span> or above
-- Java Version: [**21**](https://adoptium.net/temurin/releases) or above
-- Dependencies:
-    - [**nightcore**](https://nightexpressdev.com/nightcore/) - Plugin engine.
-- Optional Plugins:
-    - [**PacketEvents**](https://spigotmc.org/resources/80279/) or [**ProtocolLib**](https://ci.dmulloy2.net/job/ProtocolLib/) - Crate holograms.
-- Folia Supported: <span style="color:red">**No**</span>
-- Forge Supported: <span style="color:red">**No**</span>
+## Tested runtime
+
+| Component | Version |
+| --- | --- |
+| Folia / Minecraft | 1.21.11 build 14 |
+| Java | 21 |
+| Required plugin | nightcore 2.16.6 |
+| Holograms | PacketEvents 2.11.2 or ProtocolLib 5.4.0 |
+| PlaceholderAPI | 2.12.2 |
+
+Install one copy of the built ExcellentCrates JAR with nightcore. A packet library enables holograms. During a paid opening, `/crates reload` reports that an animation is active. Retry after it finishes. A normal server shutdown persists refunds for the next login.
 
 ## Links
 - [SpigotMC](https://spigotmc.org/resources/48732/)

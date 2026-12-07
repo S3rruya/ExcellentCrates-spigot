@@ -8,6 +8,7 @@ import su.nightexpress.excellentcrates.api.crate.Reward;
 import su.nightexpress.excellentcrates.config.Config;
 import su.nightexpress.excellentcrates.crate.impl.Crate;
 import su.nightexpress.excellentcrates.crate.impl.Rarity;
+import su.nightexpress.excellentcrates.opening.NoAvailableRewardException;
 import su.nightexpress.excellentcrates.opening.inventory.InventoryOpening;
 import su.nightexpress.excellentcrates.opening.inventory.spinner.AbstractSpinner;
 import su.nightexpress.excellentcrates.opening.inventory.spinner.SpinMode;
@@ -58,7 +59,7 @@ public class RewardSpinner extends AbstractSpinner {
                     rarityMap.put(rarity, rarity.getWeight());
                 }
             });
-            if (rarityMap.isEmpty()) throw new IllegalStateException("No rewards available!");
+            if (rarityMap.isEmpty()) throw new NoAvailableRewardException();
 
             Rarity rarity = Rnd.getByWeight(rarityMap);
             return crate.rollReward(this.opening.getPlayer(), rarity);
@@ -66,7 +67,7 @@ public class RewardSpinner extends AbstractSpinner {
         else {
             List<Reward> rewards = crate.getRewards(player);
             rewards.removeIf(reward -> !this.rarities.contains(reward.getRarity()));
-            if (rewards.isEmpty()) throw new IllegalStateException("No rewards available!");
+            if (rewards.isEmpty()) throw new NoAvailableRewardException();
 
             return Rnd.get(rewards);
         }

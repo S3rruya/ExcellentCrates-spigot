@@ -1,0 +1,12 @@
+name: CrateLabProbe
+version: '1'
+main: laboratory.CrateLabProbe
+api-version: '1.21.11'
+folia-supported: true
+depend: [ExcellentCrates, nightcore, PlaceholderAPI]
+commands:
+  labprobe:
+    permission: cratelab.admin
+permissions:
+  cratelab.admin:
+    default: op

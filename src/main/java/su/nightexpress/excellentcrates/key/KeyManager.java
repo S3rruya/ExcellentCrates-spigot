@@ -220,13 +220,18 @@ public class KeyManager extends AbstractManager<CratesPlugin> {
 
     public void giveKeysOnHold(@NotNull Player player) {
         CrateUser user = plugin.getUserManager().getOrFetch(player);
-        user.getKeysOnHold().forEach((keyId, amount) -> {
+        for (String keyId : user.getKeysOnHold().keySet()) {
             CrateKey crateKey = this.getKeyById(keyId);
-            if (crateKey == null) return;
-
-            this.giveKey(player, crateKey, amount);
+            if (crateKey == null) continue;
+            Integer amount = user.getKeysOnHold().remove(keyId);
+            if (amount != null) this.giveKey(player, crateKey, amount);
+        }
+        user.getCrateDataMap().forEach((crateId, data) -> {
+            for (var refund : data.refunds()) {
+                if (refund.deliver(this.plugin, player, crateId)) data.removeRefund(refund);
+                else this.plugin.warn("Refund provider is unavailable for crate " + crateId + "; refund remains pending.");
+            }
         });
-        user.cleanKeysOnHold();
         this.plugin.getUserManager().save(user);
     }
 
@@ -285,9 +290,7 @@ public class KeyManager extends AbstractManager<CratesPlugin> {
         }
         else {
             plugin.runOwned(player, () -> {
-                ItemStack keyItem = key.getItemStack();
-                keyItem.setAmount(amount < 0 ? Math.abs(amount) : amount);
-                Players.addItem(player, keyItem);
+                Players.addItem(player, key.getItemStack(), Math.abs(amount));
             });
         }
     }

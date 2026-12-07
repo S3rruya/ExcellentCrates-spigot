@@ -11,7 +11,6 @@ import su.nightexpress.excellentcrates.config.Lang;
 import su.nightexpress.excellentcrates.crate.cost.Cost;
 import su.nightexpress.excellentcrates.crate.impl.Crate;
 import su.nightexpress.excellentcrates.crate.impl.CrateSource;
-import su.nightexpress.excellentcrates.data.crate.GlobalCrateData;
 import su.nightexpress.excellentcrates.data.crate.UserCrateData;
 import su.nightexpress.excellentcrates.user.CrateUser;
 import su.nightexpress.nightcore.util.Players;
@@ -35,6 +34,7 @@ public abstract class AbstractOpening implements Opening {
     protected long    tickCount;
     protected volatile boolean running;
     protected boolean refundable;
+    private boolean unavailable;
 
     private final AtomicBoolean runState = new AtomicBoolean();
 
@@ -61,7 +61,12 @@ public abstract class AbstractOpening implements Opening {
         if (!this.runState.compareAndSet(true, false)) return;
 
         this.running = false;
-        this.onStop();
+        try {
+            this.onStop();
+        }
+        finally {
+            this.plugin.getOpeningManager().getOpeningByPlayerIdMap().remove(this.player.getUniqueId(), this);
+        }
     }
 
     @Override
@@ -101,8 +106,21 @@ public abstract class AbstractOpening implements Opening {
 
     protected abstract void onComplete();
 
+    final void cancelUnavailable() {
+        this.unavailable = true;
+        this.stop();
+    }
+
     protected void onStop() {
-        if (this.isRefundable()) {
+        boolean completed = !this.unavailable && this.isCompleted();
+        if (completed && !this.plugin.getCrateManager().claimRewardLimits(this.player, this.rewards)) {
+            this.unavailable = true;
+            completed = false;
+        }
+        if (this.unavailable) {
+            Lang.CRATE_OPEN_ERROR_NO_REWARDS.message().send(this.player, repl -> repl.replace(this.crate.replacePlaceholders()));
+        }
+        if (!completed && (this.unavailable || this.isRefundable())) {
             if (this.cost != null) {
                 this.cost.refundAll(this.player);
             }
@@ -111,20 +129,16 @@ public abstract class AbstractOpening implements Opening {
             }
         }
 
-        this.plugin.getOpeningManager().removeOpening(this.getPlayer());
-
-        if (this.isCompleted()) {
+        if (completed) {
             this.onComplete();
 
             CrateUser user = plugin.getUserManager().getOrFetch(player);
             UserCrateData userData = user.getCrateData(this.crate);
-            GlobalCrateData globalData = plugin.getDataManager().getCrateDataOrCreate(this.crate);
 
             userData.addOpenings(1);
-            globalData.setLatestOpener(this.player);
-            globalData.setDirty(true);
+            plugin.getDataManager().recordOpener(this.crate, this.player);
 
-            this.rewards.forEach(reward -> reward.give(this.player));
+            this.rewards.forEach(reward -> reward.giveClaimed(this.player));
 
             if (crate.isOpeningCooldownEnabled()) {
                 userData.addOpeningStreak(1);

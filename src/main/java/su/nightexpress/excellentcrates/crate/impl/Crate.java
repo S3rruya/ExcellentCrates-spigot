@@ -1,5 +1,7 @@
 package su.nightexpress.excellentcrates.crate.impl;
 
+import su.nightexpress.excellentcrates.opening.NoAvailableRewardException;
+
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Particle;
@@ -492,6 +494,7 @@ public class Crate implements ConfigBacked {
     @NotNull
     public Reward rollReward(@Nullable Player player, @Nullable Rarity rarity) {
         List<Reward> rewards = this.getRewards(player, rarity);
+        if (rewards.isEmpty()) throw new NoAvailableRewardException();
 
         // If no rarity is specified, we have to select a random one and filter rewards by selected rarity.
         // Otherwise reward list is already obtained with specified rarity.
@@ -697,7 +700,7 @@ public class Crate implements ConfigBacked {
 
     @NotNull
     public Map<String, Cost> getCostMap() {
-        return this.costMap;
+        return new LinkedHashMap<>(this.costMap);
     }
 
     @NotNull
@@ -705,13 +708,13 @@ public class Crate implements ConfigBacked {
         return new ArrayList<>(this.costMap.values());
     }
 
-    public void addCost(@NotNull Cost cost) {
+    public synchronized void addCost(@NotNull Cost cost) {
         LinkedHashMap<String, Cost> updated = new LinkedHashMap<>(this.costMap);
         updated.put(cost.getId(), cost);
         this.costMap = updated;
     }
 
-    public void removeCost(@NotNull Cost cost) {
+    public synchronized void removeCost(@NotNull Cost cost) {
         LinkedHashMap<String, Cost> updated = new LinkedHashMap<>(this.costMap);
         updated.remove(cost.getId());
         this.costMap = updated;
@@ -824,7 +827,7 @@ public class Crate implements ConfigBacked {
 
     @NotNull
     public LinkedHashMap<String, Reward> getRewardsMap() {
-        return this.rewardMap;
+        return new LinkedHashMap<>(this.rewardMap);
     }
 
     @NotNull
@@ -863,7 +866,7 @@ public class Crate implements ConfigBacked {
         return new ArrayList<>(this.getRewards().stream().filter(predicate).toList());
     }
 
-    public void setRewards(@NotNull List<Reward> rewards) {
+    public synchronized void setRewards(@NotNull List<Reward> rewards) {
         this.rewardMap = rewards.stream().collect(
             Collectors.toMap(Reward::getId, Function.identity(), (has, add) -> add, LinkedHashMap::new));
     }
@@ -879,7 +882,7 @@ public class Crate implements ConfigBacked {
         return milestone == null ? null : milestone.getReward();
     }
 
-    public void addReward(@NotNull Reward reward) {
+    public synchronized void addReward(@NotNull Reward reward) {
         this.addReward(reward.getId(), reward);
     }
 
@@ -889,12 +892,12 @@ public class Crate implements ConfigBacked {
         this.rewardMap = updated;
     }
 
-    public void removeReward(@NotNull Reward reward) {
+    public synchronized void removeReward(@NotNull Reward reward) {
         this.removeReward(reward.getId());
         this.plugin.getDataManager().handleRewardRemoval(reward);
     }
 
-    public void removeReward(@NotNull String id) {
+    public synchronized void removeReward(@NotNull String id) {
         LinkedHashMap<String, Reward> updated = new LinkedHashMap<>(this.rewardMap);
         updated.remove(id);
         this.rewardMap = updated;

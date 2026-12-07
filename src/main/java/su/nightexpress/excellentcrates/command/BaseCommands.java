@@ -340,9 +340,8 @@ public class BaseCommands {
         boolean silent = context.hasFlag(CommandFlags.SILENT);
 
         Players.getOnline().forEach(player -> {
-            if (!player.hasPermission(Perms.INCLUDE_KEY_GIVEALL)) return;
-
             plugin.runOwned(player, () -> {
+                if (!player.hasPermission(Perms.INCLUDE_KEY_GIVEALL)) return;
                 plugin.getKeyManager().giveKey(player, key, amount);
 
                 if (!silent) {

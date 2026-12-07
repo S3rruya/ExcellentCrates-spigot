@@ -9,12 +9,14 @@ import su.nightexpress.nightcore.db.AbstractUser;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class CrateUser extends AbstractUser {
 
-    private final Map<String, Integer>       keys;
+    private final AtomicLong revision = new AtomicLong();
+    private volatile Map<String, Integer> keys;
     private final Map<String, Integer>       keysOnHold;
-    private final Map<String, UserCrateData> crateDataMap;
+    private volatile Map<String, UserCrateData> crateDataMap;
 
     public CrateUser(@NotNull UUID uuid, @NotNull String name) {
         this(uuid, name, System.currentTimeMillis(), System.currentTimeMillis(),
@@ -60,6 +62,19 @@ public class CrateUser extends AbstractUser {
     @NotNull
     public Map<String, Integer> getKeysOnHold() {
         return this.keysOnHold;
+    }
+
+    public long revision() {
+        return this.revision.get();
+    }
+
+    public void markChanged() {
+        this.revision.incrementAndGet();
+    }
+
+    public void applySynchronizedData(CrateUser fresh) {
+        this.keys = fresh.keys;
+        this.crateDataMap = fresh.crateDataMap;
     }
 
     public void addKeys(@NotNull String id, int amount) {

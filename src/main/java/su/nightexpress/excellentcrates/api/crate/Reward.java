@@ -48,6 +48,11 @@ public interface Reward {
 
     void give(@NotNull Player player);
 
+    /** Deliver a winner whose limits were reserved together with the other winning slots. */
+    default void giveClaimed(@NotNull Player player) {
+        this.give(player);
+    }
+
     double getRollChance();
 
     @NotNull String getId();

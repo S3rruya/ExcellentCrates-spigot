@@ -198,6 +198,11 @@ public abstract class AbstractReward implements Reward {
     }
 
     @Override
+    public void giveClaimed(@NotNull Player player) {
+        this.plugin.getCrateManager().deliverReward(player, this);
+    }
+
+    @Override
     public double getRollChance() {
         double sum = this.crate.getRewards(this.rarity).stream().mapToDouble(Reward::getWeight).sum();
         double rarityChance = this.rarity.getRollChance(this.crate);

@@ -2,6 +2,8 @@ package su.nightexpress.excellentcrates;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
 import org.bukkit.entity.Entity;
 import org.jetbrains.annotations.NotNull;
 import su.nightexpress.excellentcrates.api.addon.CratesAddon;
@@ -136,6 +138,7 @@ public class CratesPlugin extends NightPlugin {
         if (this.userManager != null) this.userManager.shutdown();
         if (this.dataManager != null) this.dataManager.shutdown();
         if (this.dataHandler != null) this.dataHandler.shutdown();
+        if (this.crateLogger != null) this.crateLogger.close();
         if (this.dialogRegistry != null) this.dialogRegistry.clear();
 
         if (Plugins.hasPlaceholderAPI()) {
@@ -151,6 +154,21 @@ public class CratesPlugin extends NightPlugin {
         super.onShutdown();
         Keys.clear();
         CratesAPI.clear();
+    }
+
+    @Override
+    public void doReload(@NotNull CommandSender sender) {
+        Bukkit.getGlobalRegionScheduler().execute(this, () -> {
+            if (!this.openingManager.quiesceIfIdle()) {
+                Runnable feedback = () -> Lang.RELOAD_BUSY.message().send(sender);
+                if (sender instanceof Player player) this.runOwned(player, feedback);
+                else feedback.run();
+                return;
+            }
+            // The core tears down all managers. Its log message is valid from the global region.
+            super.doReload(Bukkit.getConsoleSender());
+            if (sender instanceof Player player) this.runOwned(player, () -> Lang.RELOAD_DONE.message().send(player));
+        });
     }
 
     private void loadCommands() {

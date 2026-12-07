@@ -1,6 +1,7 @@
 package su.nightexpress.excellentcrates.data.reward;
 
 import org.bukkit.entity.Player;
+import su.nightexpress.excellentcrates.data.StoredRow;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import su.nightexpress.excellentcrates.api.crate.Reward;
@@ -10,7 +11,7 @@ import su.nightexpress.nightcore.util.TimeUtil;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
-public class RewardData {
+public class RewardData extends StoredRow {
 
     private final String crateId;
     private final String rewardId;
@@ -19,7 +20,6 @@ public class RewardData {
     private final AtomicInteger rolls = new AtomicInteger();
     private volatile long cooldownUntil;
 
-    private volatile boolean saveRequired;
 
     @NotNull
     public static RewardData create(@NotNull Reward reward, @Nullable Player player) {
@@ -38,11 +38,11 @@ public class RewardData {
     }
 
     public boolean isSaveRequired() {
-        return this.saveRequired;
+        return this.needsWrite();
     }
 
     public void setSaveRequired(boolean saveRequired) {
-        this.saveRequired = saveRequired;
+        this.changed(saveRequired);
     }
 
     public void reset() {
@@ -51,7 +51,7 @@ public class RewardData {
     }
 
     public boolean isOnCooldown() {
-        return !this.isCooldownExpired();
+        return this.cooldownUntil > 0L && !this.isCooldownExpired();
     }
 
     public boolean isCooldownExpired() {

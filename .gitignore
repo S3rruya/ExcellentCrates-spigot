@@ -1,2 +1,4 @@
 /target/
 /.idea/
+/lab/__pycache__/
+/lab/node_modules/

@@ -1,6 +1,5 @@
 package su.nightexpress.excellentcrates.opening;
 
-import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.entity.Player;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -26,15 +25,24 @@ public class OpeningManager extends AbstractManager<CratesPlugin> {
 
     private final Map<String, OpeningProvider> providerByIdMap;
     private final Map<UUID, Opening>           openingByPlayerMap;
-    private final Map<UUID, ScheduledTask>     tickerByPlayerMap;
 
     private final DummyProvider dummyProvider;
+    private boolean accepting = true;
+
+    public synchronized boolean quiesceIfIdle() {
+        if (!this.accepting || !this.openingByPlayerMap.isEmpty()) return false;
+        this.accepting = false;
+        return true;
+    }
+
+    private synchronized boolean admit(UUID id, Opening opening) {
+        return this.accepting && this.openingByPlayerMap.putIfAbsent(id, opening) == null;
+    }
 
     public OpeningManager(@NotNull CratesPlugin plugin) {
         super(plugin);
         this.providerByIdMap = new HashMap<>();
         this.openingByPlayerMap = new ConcurrentHashMap<>();
-        this.tickerByPlayerMap = new ConcurrentHashMap<>();
         this.dummyProvider = new DummyProvider(plugin);
     }
 
@@ -48,10 +56,13 @@ public class OpeningManager extends AbstractManager<CratesPlugin> {
 
     @Override
     protected void onShutdown() {
-        this.tickerByPlayerMap.values().forEach(ScheduledTask::cancel);
-        this.tickerByPlayerMap.clear();
-
-        this.getOpenings().forEach(Opening::stop);
+        if (org.bukkit.Bukkit.isStopping()) {
+            // Folia has halted its region schedulers. World and inventory operations must wait for login.
+            this.getOpenings().forEach(opening -> InterruptedOpening.defer(this.plugin, opening));
+        }
+        else {
+            this.getOpenings().forEach(Opening::stop);
+        }
         this.providerByIdMap.clear();
         this.openingByPlayerMap.clear();
     }
@@ -160,19 +171,21 @@ public class OpeningManager extends AbstractManager<CratesPlugin> {
     }
 
     public void stopOpening(@NotNull Player player) {
-        Opening opening = this.removeOpening(player);
+        Opening opening = this.getOpening(player);
         if (opening == null) return;
 
-        opening.stop();
+        if (opening instanceof AbstractOpening builtIn && !opening.isCompleted()) builtIn.setRefundable(true);
+        try {
+            opening.stop();
+        }
+        finally {
+            this.openingByPlayerMap.remove(player.getUniqueId(), opening);
+        }
     }
 
     @Nullable
     public Opening removeOpening(@NotNull Player player) {
         UUID playerId = player.getUniqueId();
-        ScheduledTask ticker = this.tickerByPlayerMap.remove(playerId);
-        if (ticker != null) {
-            ticker.cancel();
-        }
         return this.openingByPlayerMap.remove(playerId);
     }
 
@@ -194,34 +207,51 @@ public class OpeningManager extends AbstractManager<CratesPlugin> {
     }
 
     public boolean startOpening(@NotNull Player player, @NotNull Opening opening, boolean instaRoll) {
+        return this.startOpening(player, opening, instaRoll, () -> {});
+    }
+
+    public boolean startOpening(@NotNull Player player, @NotNull Opening opening, boolean instaRoll, @NotNull Runnable charge) {
         UUID playerId = player.getUniqueId();
+        if (!this.admit(playerId, opening)) return false;
 
-        if (this.openingByPlayerMap.putIfAbsent(playerId, opening) != null) {
-            return false;
-        }
-
-        ScheduledTask ticker = player.getScheduler().runAtFixedRate(this.plugin, task -> {
-            if (!opening.isRunning()) {
+        var ticker = player.getScheduler().runAtFixedRate(this.plugin, task -> {
+            if (this.openingByPlayerMap.get(playerId) != opening || !opening.isRunning()) {
+                this.openingByPlayerMap.remove(playerId, opening);
                 task.cancel();
-                this.tickerByPlayerMap.remove(playerId, task);
                 return;
             }
-            opening.tick();
-        }, () -> {
-            this.tickerByPlayerMap.remove(playerId);
-            this.openingByPlayerMap.remove(playerId, opening);
-        }, 1L, 1L);
+            try {
+                opening.tick();
+            }
+            catch (NoAvailableRewardException exhausted) {
+                cancelUnavailable(opening);
+            }
+        }, () -> this.openingByPlayerMap.remove(playerId, opening), 1L, 1L);
 
         if (ticker == null) {
             this.openingByPlayerMap.remove(playerId, opening);
             return false;
         }
-
-        this.tickerByPlayerMap.put(playerId, ticker);
-
-        opening.start();
-
-        if (instaRoll) opening.instaRoll();
+        try {
+            charge.run();
+            opening.start();
+            if (instaRoll && opening.isRunning()) opening.instaRoll();
+        }
+        catch (NoAvailableRewardException exhausted) {
+            cancelUnavailable(opening);
+            return false;
+        }
+        finally {
+            if (!opening.isRunning()) {
+                ticker.cancel();
+                this.openingByPlayerMap.remove(playerId, opening);
+            }
+        }
         return true;
+    }
+
+    private static void cancelUnavailable(Opening opening) {
+        if (opening instanceof AbstractOpening builtIn) builtIn.cancelUnavailable();
+        else opening.stop();
     }
 }

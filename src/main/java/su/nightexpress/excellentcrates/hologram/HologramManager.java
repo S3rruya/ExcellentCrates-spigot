@@ -27,7 +27,7 @@ public class HologramManager extends AbstractManager<CratesPlugin> {
 
     private final Map<String, FakeDisplay> displayMap;
 
-    private HologramHandler handler;
+    private volatile HologramHandler handler;
 
     public HologramManager(@NotNull CratesPlugin plugin) {
         super(plugin);
@@ -45,7 +45,7 @@ public class HologramManager extends AbstractManager<CratesPlugin> {
 
     @Override
     protected void onShutdown() {
-        this.displayMap.values().forEach(this::discard);
+        if (!org.bukkit.Bukkit.isStopping()) this.displayMap.values().forEach(this::discard);
         this.displayMap.clear();
 
         this.handler = null;
@@ -121,8 +121,9 @@ public class HologramManager extends AbstractManager<CratesPlugin> {
     }
 
     public void removeForViewer(@NotNull Player player, @NotNull FakeEntityGroup group) {
-        group.removeViewer(player);
-        this.handler.sendDestroyEntityPacket(player, group.getEntityIDs());
+        if (!group.getViewerIds().remove(player.getUniqueId())) return;
+        HologramHandler packets = this.handler;
+        if (packets != null) packets.sendDestroyEntityPacket(player, group.getEntityIDs());
     }
 
 
@@ -139,8 +140,16 @@ public class HologramManager extends AbstractManager<CratesPlugin> {
     }
 
     public void discard(@NotNull FakeEntityGroup group) {
-        group.clearViewers();
-        this.handler.sendDestroyEntityPacket(group.getEntityIDs());
+        HologramHandler packets = this.handler;
+        if (packets == null || group.getViewerIds().isEmpty()) return;
+        Set<Integer> ids = group.getEntityIDs();
+        for (UUID id : Set.copyOf(group.getViewerIds())) {
+            if (!group.getViewerIds().remove(id)) continue;
+            Player viewer = this.plugin.getServer().getPlayer(id);
+            if (viewer != null && this.plugin.isEnabled()) {
+                this.plugin.runOwned(viewer, () -> packets.sendDestroyEntityPacket(viewer, ids));
+            }
+        }
     }
 
 
@@ -169,13 +178,13 @@ public class HologramManager extends AbstractManager<CratesPlugin> {
                 continue;
             }
 
-            this.plugin.runOwned(location, () -> this.renderGroup(group, location, text, heightOffset, lineGap, distance));
+            this.plugin.runOwned(location, () -> this.renderGroup(crate, display, group, location, text, heightOffset, lineGap, distance));
         }
     }
 
-    private void renderGroup(@NotNull FakeEntityGroup group, @NotNull Location location, @NotNull List<String> text,
+    private void renderGroup(@NotNull Crate crate, @NotNull FakeDisplay display, @NotNull FakeEntityGroup group, @NotNull Location location, @NotNull List<String> text,
                              double heightOffset, double lineGap, double distance) {
-        if (group.isDisabled() || !this.hasHandler()) return;
+        if (this.getDisplay(crate) != display || group.isDisabled() || !this.hasHandler() || !location.isChunkLoaded()) return;
 
         if (group.getEntities().isEmpty()) {
             double height = location.getBlock().getBoundingBox().getHeight() / 2D + heightOffset;
@@ -186,36 +195,29 @@ public class HologramManager extends AbstractManager<CratesPlugin> {
             }
         }
 
-        Collection<Player> players = location.getNearbyPlayers(distance);
-
-        for (UUID viewerId : group.getViewerIds()) {
-            Player viewer = this.plugin.getServer().getPlayer(viewerId);
-            if (viewer == null) {
-                group.removeViewer(viewerId);
-            }
-            else if (!players.contains(viewer)) {
-                this.removeForViewer(viewer, group);
-            }
+        Set<Player> tracking = new HashSet<>(location.getWorld().getPlayersSeeingChunk(location.getBlockX() >> 4, location.getBlockZ() >> 4));
+        for (UUID id : group.getViewerIds()) {
+            Player viewer = this.plugin.getServer().getPlayer(id);
+            if (viewer == null) group.removeViewer(id);
+            else if (!tracking.contains(viewer)) this.plugin.runOwned(viewer, () -> this.removeForViewer(viewer, group));
         }
-
-        if (players.isEmpty()) {
-            this.discard(group);
-            return;
+        for (Player viewer : tracking) {
+            this.plugin.runOwned(viewer, () -> {
+                HologramHandler packets = this.handler;
+                if (packets == null || this.getDisplay(crate) != display || group.isDisabled()) return;
+                if (viewer.getWorld() != location.getWorld() || viewer.getLocation().distanceSquared(location) > distance * distance) {
+                    this.removeForViewer(viewer, group);
+                    return;
+                }
+                boolean spawn = !group.isViewer(viewer);
+                List<String> lines = Replacer.create().replacePlaceholderAPI(viewer).apply(text);
+                List<FakeEntity> entities = group.getEntities();
+                for (int i = 0; i < entities.size(); i++) {
+                    packets.sendHologramPackets(viewer, entities.get(i), spawn, i < lines.size() ? lines.get(i) : "");
+                }
+                group.addViewer(viewer);
+            });
         }
-
-        List<FakeEntity> holograms = group.getEntities();
-
-        players.forEach(player -> {
-            boolean needSpawn = !group.isViewer(player);
-
-            List<String> hologramText = Replacer.create().replacePlaceholderAPI(player).apply(text);
-            for (int index = 0; index < holograms.size(); index++) {
-                String line = index >= hologramText.size() ? "" : hologramText.get(index);
-                this.handler.sendHologramPackets(player, holograms.get(index), needSpawn, line);
-            }
-
-            group.addViewer(player);
-        });
     }
 
     private void createIfAbsent(@NotNull Crate crate) {

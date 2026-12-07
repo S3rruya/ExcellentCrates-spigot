@@ -187,6 +187,13 @@ public class Lang implements LangContainer {
         GRAY.wrap("You can preview this crate again in " + SOFT_RED.wrap(GENERIC_TIME))
     );
 
+    public static final MessageLocale RELOAD_BUSY = LangEntry.builder("Command.Reload.Busy").chatMessage(
+        SOFT_RED.wrap("Crates are still being opened. Try again when the animations have finished.")
+    );
+    public static final MessageLocale RELOAD_DONE = LangEntry.builder("Command.Reload.Complete").chatMessage(
+        GREEN.wrap("Crate configuration reloaded.")
+    );
+
     public static final MessageLocale ERROR_DATA_IS_LOADING = LangEntry.builder("Error.DataIsLoading").chatMessage(
         SOFT_RED.wrap("Data is still loading... Please try again later.")
     );

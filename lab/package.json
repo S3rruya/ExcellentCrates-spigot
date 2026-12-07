@@ -1,0 +1,10 @@
+{
+  "name": "excellentcrates-folia-laboratory",
+  "private": true,
+  "dependencies": {
+    "mineflayer": "4.37.1"
+  },
+  "optionalDependencies": {
+    "bedrock-protocol": "3.61.0"
+  }
+}

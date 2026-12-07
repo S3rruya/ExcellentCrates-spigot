@@ -75,7 +75,7 @@ public class SelectableOpening extends AbstractOpening {
     }
 
     public boolean giveSelectedRewards() {
-        if (!this.isAllRewardsSelected()) return false;
+        if (this.selectedRewards.isEmpty() || !this.isAllRewardsSelected()) return false;
 
         this.setRefundable(false);
 

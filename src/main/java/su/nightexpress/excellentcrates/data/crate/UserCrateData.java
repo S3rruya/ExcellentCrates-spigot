@@ -2,7 +2,27 @@ package su.nightexpress.excellentcrates.data.crate;
 
 import su.nightexpress.nightcore.util.TimeUtil;
 
+import java.util.List;
+import java.util.ArrayList;
+import su.nightexpress.excellentcrates.opening.InterruptedOpening;
+
 public class UserCrateData {
+    private volatile List<InterruptedOpening> refunds = List.of();
+
+    public List<InterruptedOpening> refunds() { return this.refunds; }
+
+    public synchronized void addRefund(InterruptedOpening refund) {
+        var updated = new ArrayList<>(this.refunds);
+        updated.add(refund);
+        this.refunds = List.copyOf(updated);
+    }
+
+    public synchronized void removeRefund(InterruptedOpening refund) {
+        var updated = new ArrayList<>(this.refunds);
+        updated.remove(refund);
+        this.refunds = List.copyOf(updated);
+    }
+
 
     private long cooldownTimestamp;
     private int openingStreak;

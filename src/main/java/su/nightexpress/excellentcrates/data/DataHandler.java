@@ -24,6 +24,10 @@ import su.nightexpress.nightcore.db.sql.query.impl.SelectQuery;
 import su.nightexpress.nightcore.db.sql.query.type.ValuedQuery;
 import su.nightexpress.nightcore.util.Lists;
 
+import su.nightexpress.nightcore.db.sql.query.type.AbstractQuery;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.*;
@@ -143,17 +147,18 @@ public class DataHandler extends AbstractUserDataManager<CratesPlugin, CrateUser
             if (user.isAutoSavePlanned()) continue;
             if (!user.isAutoSyncReady()) continue;
 
-            // Do not sync while opening crates.
-            Player player = user.getPlayer();
-            if (player != null && plugin.getOpeningManager().isOpening(player)) continue;
-
+            long revision = user.revision();
+            if (this.plugin.getOpeningManager().getOpeningByPlayerIdMap().containsKey(user.getId())) continue;
             CrateUser fresh = this.getUser(user.getId());
             if (fresh == null) continue;
 
-            user.getKeysMap().clear();
-            user.getKeysMap().putAll(fresh.getKeysMap());
-            user.getCrateDataMap().clear();
-            user.getCrateDataMap().putAll(fresh.getCrateDataMap());
+            Player player = user.getPlayer();
+            if (player == null) continue;
+            player.getScheduler().execute(this.plugin, () -> {
+                if (this.plugin.getDataHandler() != this || this.plugin.getUserManager().getLoaded(user.getId()) != user) return;
+                if (user.revision() != revision || user.isAutoSavePlanned() || this.plugin.getOpeningManager().isOpening(player)) return;
+                user.applySynchronizedData(fresh);
+            }, null, 1L);
         }
 
         this.plugin.getDataManager().handleSynchronization();
@@ -200,11 +205,57 @@ public class DataHandler extends AbstractUserDataManager<CratesPlugin, CrateUser
         columns.add(COLUMN_KEYS_ON_HOLD);
     }
 
+    private <T> List<T> readRows(String table, SelectQuery<T> query) {
+        var rows = new ArrayList<T>();
+        try (Connection connection = this.connector.getConnection();
+             PreparedStatement statement = connection.prepareStatement(query.createSQL(table))) {
+            query.onExecute(statement, rows);
+            return rows;
+        }
+        catch (SQLException ex) {
+            throw new IllegalStateException("Could not read crate state from " + table, ex);
+        }
+    }
+
     @NotNull
     public List<GlobalCrateData> loadCrateDatas() {
         SelectQuery<GlobalCrateData> query = new SelectQuery<>(DataQueries.CRATE_DATA_LOADER).all();
 
-        return this.select(this.tableCrateData, query);
+        return this.readRows(this.tableCrateData, query);
+    }
+
+    void writeCrateRows(Collection<GlobalCrateData> rows) throws SQLException {
+        this.writeRows(this.tableCrateData, rows, DataQueries.CRATE_DATA_INSERT, DataQueries.CRATE_DATA_UPDATE);
+    }
+
+    void writeLimitRows(Collection<RewardData> rows) throws SQLException {
+        this.writeRows(this.tableRewardLimits, rows, DataQueries.REWARD_LIMIT_INSERT, DataQueries.REWARD_LIMIT_UPDATE);
+    }
+
+    private <T extends StoredRow> void writeRows(String table, Collection<T> rows, AbstractQuery<T> insert, AbstractQuery<T> update) throws SQLException {
+        try (Connection connection = this.connector.getConnection()) {
+            connection.setAutoCommit(false);
+            try (PreparedStatement create = connection.prepareStatement(insert.createSQL(table));
+                 PreparedStatement change = connection.prepareStatement(update.createSQL(table))) {
+                for (T row : rows) {
+                    if (row.needsInsert()) {
+                        insert.onExecute(create, row);
+                        create.addBatch();
+                    }
+                    else {
+                        update.onExecute(change, row);
+                        change.addBatch();
+                    }
+                }
+                create.executeBatch();
+                change.executeBatch();
+                connection.commit();
+            }
+            catch (SQLException ex) {
+                connection.rollback();
+                throw ex;
+            }
+        }
     }
 
     public void insertCrateData(@NotNull GlobalCrateData data) {
@@ -233,7 +284,7 @@ public class DataHandler extends AbstractUserDataManager<CratesPlugin, CrateUser
     public List<RewardData> loadRewardLimits() {
         SelectQuery<RewardData> query = new SelectQuery<>(DataQueries.REWARD_LIMIT_LOADER).all();
 
-        return this.select(this.tableRewardLimits, query);
+        return this.readRows(this.tableRewardLimits, query);
     }
 
     public void insertRewardLimit(@NotNull RewardData limit) {

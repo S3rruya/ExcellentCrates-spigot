@@ -12,19 +12,32 @@ import su.nightexpress.excellentcrates.crate.reward.RewardKey;
 import su.nightexpress.excellentcrates.data.reward.RewardData;
 import su.nightexpress.nightcore.manager.AbstractManager;
 
+import java.sql.SQLException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
 
 public class DataManager extends AbstractManager<CratesPlugin> {
 
-    private final Map<String, GlobalCrateData> crateDataMap;
-    private final Map<RewardKey, RewardData>   rewardLimitMap;
+    private volatile Map<String, GlobalCrateData> crateDataMap;
+    private volatile Map<RewardKey, RewardData> rewardLimitMap;
 
     private volatile boolean dataLoaded;
+    private final Object storage = new Object();
+    private long claimVersion;
+    private long crateVersion;
+    private final AtomicBoolean newRowsQueued = new AtomicBoolean();
+    private volatile boolean closed;
+
+    public void recordLimitChange() {
+        // Called under the same short monitor as reward claims and publication of DB snapshots.
+        this.claimVersion++;
+    }
 
     public DataManager(@NotNull CratesPlugin plugin) {
         super(plugin);
@@ -42,6 +55,7 @@ public class DataManager extends AbstractManager<CratesPlugin> {
 
     @Override
     protected void onShutdown() {
+        this.closed = true;
         this.saveData();
         this.crateDataMap.clear();
         this.rewardLimitMap.clear();
@@ -54,53 +68,105 @@ public class DataManager extends AbstractManager<CratesPlugin> {
     }
 
     public void saveCrateDatas() {
-        Set<GlobalCrateData> dataSet = this.getCrateDatas().stream()
-            .filter(GlobalCrateData::isDirty)
-            .peek(data -> data.setDirty(false))
-            .collect(Collectors.toSet());
-        if (dataSet.isEmpty()) return;
-
-        this.plugin.getDataHandler().updateCrateDatas(dataSet);
-        //this.plugin.debug("Saved " + dataSet.size() + " crate datas.");
+        synchronized (this.storage) {
+            this.flush(this.crateDataMap.values(), this.plugin.getDataHandler()::writeCrateRows);
+        }
     }
 
     public void saveRewardLimits() {
-        Set<RewardData> limits = this.getRewardLimits().stream()
-            .filter(RewardData::isSaveRequired)
-            .peek(data -> data.setSaveRequired(false))
-            .collect(Collectors.toSet());
-        if (limits.isEmpty()) return;
+        synchronized (this.storage) {
+            this.flush(this.rewardLimitMap.values(), this.plugin.getDataHandler()::writeLimitRows);
+        }
+    }
 
-        this.plugin.getDataHandler().updateRewardLimits(limits);
-        //this.plugin.debug("Saved " + limits.size() + " reward limits.");
+    @FunctionalInterface
+    private interface RowWriter<T> {
+        void write(Collection<T> rows) throws SQLException;
+    }
+
+    private <T extends StoredRow> void flush(Collection<T> rows, RowWriter<T> writer) {
+        Map<T, Long> versions = new HashMap<>();
+        for (T row : rows) {
+            if (row.needsWrite()) versions.put(row, row.revision());
+        }
+        if (versions.isEmpty()) return;
+        try {
+            writer.write(versions.keySet());
+            versions.forEach(StoredRow::committed);
+        }
+        catch (SQLException ex) {
+            this.plugin.getLogger().log(java.util.logging.Level.WARNING, "Could not save crate state. The batch remains pending.", ex);
+        }
+    }
+
+    private void scheduleNewRows() {
+        if (this.newRowsQueued.compareAndSet(false, true)) {
+            this.plugin.runTaskAsync(() -> {
+                this.newRowsQueued.set(false);
+                if (!this.closed) this.saveData();
+            });
+        }
     }
 
     public void loadData() {
-        this.loadCrateDatas();
-        this.loadRewardLimits();
-
-        this.dataLoaded = true;
+        try {
+            this.loadCrateDatas();
+            this.loadRewardLimits();
+            this.dataLoaded = !this.closed;
+        }
+        catch (IllegalStateException failure) {
+            if (this.closed) return;
+            this.plugin.getLogger().log(java.util.logging.Level.WARNING, "Crate state is unavailable; retrying in five seconds.", failure);
+            this.plugin.getServer().getAsyncScheduler().runDelayed(this.plugin, task -> {
+                if (!this.closed) this.loadData();
+            }, 5, java.util.concurrent.TimeUnit.SECONDS);
+        }
     }
 
     public void loadCrateDatas() {
-        this.crateDataMap.clear();
-
-        this.plugin.getDataHandler().loadCrateDatas().forEach(data -> {
-            this.crateDataMap.put(data.getCrateId(), data);
-        });
-
-        //this.plugin.debug("Loaded " + this.crateDataMap.size() + " crate datas.");
+        synchronized (this.storage) {
+            long version;
+            synchronized (this) { version = this.crateVersion; }
+            Map<String, GlobalCrateData> rows = new ConcurrentHashMap<>();
+            for (GlobalCrateData row : this.plugin.getDataHandler().loadCrateDatas()) rows.put(row.getCrateId(), row);
+            this.crateDataMap.forEach((key, row) -> {
+                if (row.isDirty()) rows.put(key, row);
+            });
+            synchronized (this) {
+                if (this.crateVersion == version) this.crateDataMap = rows;
+            }
+        }
     }
 
     public void loadRewardLimits() {
-        this.rewardLimitMap.clear();
-
-        this.plugin.getDataHandler().loadRewardLimits().forEach(this::addRewardLimit);
-
-        //this.plugin.debug("Loaded " + this.rewardLimitMap.size() + " reward limit datas.");
+        synchronized (this.storage) {
+            long version;
+            synchronized (this) { version = this.claimVersion; }
+            Map<RewardKey, RewardData> rows = new ConcurrentHashMap<>();
+            this.plugin.getDataHandler().loadRewardLimits().forEach(limit -> rows.put(getRewardKey(limit), limit));
+            this.rewardLimitMap.forEach((key, row) -> {
+                if (row.isSaveRequired()) rows.put(key, row);
+            });
+            synchronized (this) {
+                // Publish in constant time. A concurrent win leaves the current view intact until the next sync.
+                if (this.claimVersion == version) this.rewardLimitMap = rows;
+            }
+        }
     }
 
+    public synchronized void recordOpener(@NotNull Crate crate, @NotNull Player player) {
+        GlobalCrateData row = this.getCrateDataOrCreate(crate);
+        row.setLatestOpener(player);
+        row.setDirty(true);
+        this.crateVersion++;
+    }
 
+    public synchronized void recordReward(@NotNull Reward reward) {
+        GlobalCrateData row = this.getCrateDataOrCreate(reward.getCrate());
+        row.setLatestReward(reward);
+        row.setDirty(true);
+        this.crateVersion++;
+    }
 
     public void handleSynchronization() {
         if (!this.isDataLoaded()) return;
@@ -145,19 +211,21 @@ public class DataManager extends AbstractManager<CratesPlugin> {
     }
 
     @NotNull
-    public GlobalCrateData getCrateDataOrCreate(@NotNull Crate crate) {
+    public synchronized GlobalCrateData getCrateDataOrCreate(@NotNull Crate crate) {
         GlobalCrateData data = this.getCrateData(crate.getId());
         if (data != null) return data;
 
         GlobalCrateData fresh = GlobalCrateData.create(crate);
+        fresh.markNew();
         GlobalCrateData existing = this.crateDataMap.putIfAbsent(fresh.getCrateId(), fresh);
         if (existing != null) return existing;
-
-        this.plugin.runTaskAsync(() -> this.plugin.getDataHandler().insertCrateData(fresh));
+        this.crateVersion++;
+        this.scheduleNewRows();
         return fresh;
     }
 
-    public void deleteCrateData(@NotNull Crate crate) {
+    public synchronized void deleteCrateData(@NotNull Crate crate) {
+        this.crateVersion++;
         this.plugin.runTaskAsync(() -> this.plugin.getDataHandler().deleteCrateData(crate));
         this.crateDataMap.remove(crate.getId());
     }
@@ -165,15 +233,17 @@ public class DataManager extends AbstractManager<CratesPlugin> {
 
 
     @NotNull
-    public RewardData getRewardLimitOrCreate(@NotNull Reward reward, @Nullable Player player) {
+    public synchronized RewardData getRewardLimitOrCreate(@NotNull Reward reward, @Nullable Player player) {
         RewardData limit = this.getRewardLimit(reward, player);
         if (limit != null) return limit;
 
         RewardData fresh = RewardData.create(reward, player);
+        fresh.markNew();
         RewardData existing = this.rewardLimitMap.putIfAbsent(getRewardKey(fresh), fresh);
         if (existing != null) return existing;
 
-        this.plugin.runTaskAsync(() -> this.plugin.getDataHandler().insertRewardLimit(fresh));
+        this.claimVersion++;
+        this.scheduleNewRows();
         return fresh;
     }
 
@@ -188,24 +258,22 @@ public class DataManager extends AbstractManager<CratesPlugin> {
         return new HashSet<>(this.rewardLimitMap.values());
     }
 
-    private void addRewardLimit(@NotNull RewardData limit) {
-        RewardKey key = getRewardKey(limit);
-        this.rewardLimitMap.put(key, limit);
-    }
-
-    public void deleteRewardLimit(@NotNull RewardData limit) {
+    public synchronized void deleteRewardLimit(@NotNull RewardData limit) {
+        this.claimVersion++;
         this.plugin.runTaskAsync(() -> this.plugin.getDataHandler().deleteRewardLimit(limit));
         this.rewardLimitMap.remove(getRewardKey(limit));
     }
 
-    public void deleteRewardLimits(@NotNull Crate crate) {
+    public synchronized void deleteRewardLimits(@NotNull Crate crate) {
+        this.claimVersion++;
         String crateId = crate.getId();
 
         this.plugin.runTaskAsync(() -> this.plugin.getDataHandler().deleteRewardLimits(crate));
         this.rewardLimitMap.keySet().removeIf(key -> key.crateId().equalsIgnoreCase(crateId));
     }
 
-    public void deleteRewardLimits(@NotNull Reward reward) {
+    public synchronized void deleteRewardLimits(@NotNull Reward reward) {
+        this.claimVersion++;
         String crateId = reward.getCrate().getId();
         String rewardId = reward.getId();
 
@@ -213,7 +281,8 @@ public class DataManager extends AbstractManager<CratesPlugin> {
         this.rewardLimitMap.keySet().removeIf(key -> key.crateId().equalsIgnoreCase(crateId) && key.rewardId().equalsIgnoreCase(rewardId));
     }
 
-    public void deleteRewardLimits(@NotNull UUID playerId) {
+    public synchronized void deleteRewardLimits(@NotNull UUID playerId) {
+        this.claimVersion++;
         String holder = playerId.toString();
 
         this.plugin.runTaskAsync(() -> this.plugin.getDataHandler().deleteRewardLimits(playerId));

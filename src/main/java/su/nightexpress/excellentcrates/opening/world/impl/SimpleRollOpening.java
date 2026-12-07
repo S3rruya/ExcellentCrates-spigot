@@ -3,11 +3,11 @@ package su.nightexpress.excellentcrates.opening.world.impl;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Sound;
-import org.bukkit.block.Block;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.util.Vector;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import su.nightexpress.excellentcrates.CratesPlugin;
@@ -30,7 +30,8 @@ public class SimpleRollOpening extends WorldOpening {
     private long spinCount;
     private long finishDelay;
 
-    private Item     rewardDisplay;
+    private final AtomicReference<Item> rewardDisplay = new AtomicReference<>();
+    private volatile boolean visualsClosed;
     private Location displayLocation;
 
     public SimpleRollOpening(@NotNull CratesPlugin plugin,
@@ -49,10 +50,11 @@ public class SimpleRollOpening extends WorldOpening {
     }
 
     private void onFirstTick() {
-        Block block = this.source.getBlock();
+        WorldPos blockPos = this.source.getBlockPos();
 
         Location center;
-        if (block == null) {
+        Location blockLocation = blockPos == null ? null : blockPos.toLocation();
+        if (blockLocation == null) {
             Location playerLoc = this.player.getEyeLocation().clone();
             Vector direction = playerLoc.getDirection();
 
@@ -64,12 +66,11 @@ public class SimpleRollOpening extends WorldOpening {
         }
         else {
             double offset = Math.max(0, this.crate.getHologramYOffset());
-            double blockHeight = Bukkit.isOwnedByCurrentRegion(block.getLocation()) ? block.getBoundingBox().getHeight() : 1D;
+            double blockHeight = Bukkit.isOwnedByCurrentRegion(blockLocation) ? blockLocation.getBlock().getBoundingBox().getHeight() : 1D;
             double height = blockHeight + offset;
 
-            center = LocationUtil.setCenter2D(block.getLocation()).add(0, height, 0);
+            center = LocationUtil.setCenter2D(blockLocation).add(0, height, 0);
 
-            WorldPos blockPos = WorldPos.from(block);
             this.hideHologram(blockPos);
         }
 
@@ -131,20 +132,12 @@ public class SimpleRollOpening extends WorldOpening {
     protected void onStop() {
         this.addReward(this.reward);
 
-        if (this.rewardDisplay != null) {
-            Item display = this.rewardDisplay;
-            if (Bukkit.isOwnedByCurrentRegion(display)) {
-                display.remove();
-            }
-            else {
-                this.plugin.runTask(display, display::remove);
-            }
-            this.rewardDisplay = null;
-        }
+        this.visualsClosed = true;
+        Item display = this.rewardDisplay.getAndSet(null);
+        if (display != null) this.plugin.runOwned(display, display::remove);
 
-        Block block = this.source.getBlock();
-        if (block != null) {
-            WorldPos blockPos = WorldPos.from(block);
+        WorldPos blockPos = this.source.getBlockPos();
+        if (blockPos != null) {
             this.showHologram(blockPos);
         }
 
@@ -165,35 +158,52 @@ public class SimpleRollOpening extends WorldOpening {
     }
 
     private void displayReward() {
-        if (this.displayLocation == null || !Bukkit.isOwnedByCurrentRegion(this.displayLocation)) {
-            return;
+        if (this.displayLocation == null) return;
+        // Roll and resolve player-specific content on the player's owner, then send only visual data.
+        boolean finalFrame = this.isSpinsCompleted();
+        Reward frame = finalFrame ? this.reward : this.crate.rollReward(this.player);
+        ItemStack stack = frame.getPreviewItem().clone();
+        String name = frame.getName();
+        Location location = this.displayLocation.clone();
+        this.plugin.runOwned(location, () -> this.renderFrame(location, stack, name, finalFrame));
+    }
+
+    private void renderFrame(Location location, ItemStack stack, String name, boolean finalFrame) {
+        if (this.visualsClosed || !location.isChunkLoaded()) return;
+        Item display = this.rewardDisplay.get();
+        if (display == null) {
+            display = location.getWorld().spawn(location, Item.class, item -> {
+                item.setItemStack(stack);
+                item.setVelocity(new Vector());
+                item.setPersistent(false);
+                item.setCustomNameVisible(true);
+                item.setGravity(false);
+                item.setPickupDelay(Integer.MAX_VALUE);
+                item.setUnlimitedLifetime(true);
+                item.setInvulnerable(true);
+                EntityUtil.setCustomName(item, name);
+            });
+            this.rewardDisplay.set(display);
+            // Completion may have raced the regional spawn while its owner was teleporting.
+            if (this.visualsClosed) {
+                this.rewardDisplay.compareAndSet(display, null);
+                display.remove();
+                return;
+            }
         }
-
-        Reward reward = this.isSpinsCompleted() ? this.reward : this.crate.rollReward(this.player);
-
-        if (this.rewardDisplay == null) {
-            this.rewardDisplay = player.getWorld().spawn(this.displayLocation, Item.class, item -> item.setVelocity(new Vector()));
-            this.rewardDisplay.setPersistent(false);
-            this.rewardDisplay.setCustomNameVisible(true);
-            this.rewardDisplay.setGravity(false);
-            this.rewardDisplay.setPickupDelay(Integer.MAX_VALUE);
-            this.rewardDisplay.setUnlimitedLifetime(true);
-            this.rewardDisplay.setInvulnerable(true);
-            //this.rewardDisplay.setBillboard(Display.Billboard.CENTER);
-            //this.rewardDisplay.setTransformation(new Transformation(new Vector3f(), new AxisAngle4f(), new Vector3f(0.35f, 0.35f, 0.35f), new AxisAngle4f()));
+        else {
+            Item existing = display;
+            this.plugin.runOwned(existing, () -> {
+                if (this.visualsClosed || !existing.isValid()) return;
+                existing.setItemStack(stack);
+                EntityUtil.setCustomName(existing, name);
+            });
         }
-        if (this.rewardDisplay != null) {
-            ItemStack itemStack = reward.getPreviewItem();
-            this.rewardDisplay.setItemStack(itemStack);
-            EntityUtil.setCustomName(this.rewardDisplay, reward.getName());
-        }
-
-        VanillaSound.of(Sound.UI_BUTTON_CLICK, 0.5f).play(this.displayLocation);
-        VanillaSound.of(Sound.BLOCK_NOTE_BLOCK_BELL, 0.5f).play(this.displayLocation);
-
-        if (this.isSpinsCompleted()) {
-            VanillaSound.of(Sound.ENTITY_GENERIC_EXPLODE, 0.7f).play(this.displayLocation);
-            OpeningUtils.createFirework(this.displayLocation);
+        VanillaSound.of(Sound.UI_BUTTON_CLICK, 0.5f).play(location);
+        VanillaSound.of(Sound.BLOCK_NOTE_BLOCK_BELL, 0.5f).play(location);
+        if (finalFrame) {
+            VanillaSound.of(Sound.ENTITY_GENERIC_EXPLODE, 0.7f).play(location);
+            OpeningUtils.createFirework(location);
         }
     }
 }
